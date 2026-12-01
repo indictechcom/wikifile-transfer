@@ -16,6 +16,10 @@ export function properCase(str) {
     .join(" ");
 }
 
+export function normalizeLanguageCode(lang) {
+  return typeof lang === "string" ? lang.trim().toLowerCase() : "";
+}
+
 export function parseSourceUrl(url) {
   try {
     // Decode the URL in case it contains URL-encoded characters

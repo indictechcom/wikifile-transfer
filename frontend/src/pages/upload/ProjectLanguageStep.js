@@ -2,7 +2,7 @@ import React from "react";
 import { FormControl, InputLabel, Select, MenuItem, Autocomplete, TextField } from "@mui/material";
 import { useTranslation } from "react-i18next";
 import projects from "../../utils/projects";
-import { properCase } from "../../utils/helper";
+import { properCase, normalizeLanguageCode } from "../../utils/helper";
 import ISO6391 from "iso-639-1";
 import { toast } from "react-toastify";
 
@@ -52,13 +52,15 @@ const ProjectLanguageStep = ({
           
           filterSelectedOptions={true} 
           
-          options={Array.from(new Set((availableLanguages || []).map(lang => lang.trim().toLowerCase())))} 
+          options={Array.from(new Set((availableLanguages || []).map(normalizeLanguageCode)))}
           
           value={languages}
           onChange={handleLanguageChange}
           disabled={loading || !project}
           
-          isOptionEqualToValue={(option, value) => option === value}
+          isOptionEqualToValue={(option, value) =>
+            normalizeLanguageCode(option) === normalizeLanguageCode(value)
+          }
 
           getOptionLabel={(option) => {
             const englishName = ISO6391.getName(option);

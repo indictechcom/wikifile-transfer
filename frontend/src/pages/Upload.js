@@ -13,7 +13,7 @@ import EditArticleStep from "./upload/EditArticleStep";
 import UploadResultsView from "./upload/UploadResultsView";
 
 import projects from "../utils/projects";
-import { parseSourceUrl } from "../utils/helper";
+import { parseSourceUrl, normalizeLanguageCode } from "../utils/helper";
 import backendApi from "../utils/api";
 
 function Upload() {
@@ -127,17 +127,23 @@ function Upload() {
         }
         return "enter-valid-source-url";
 
-      case 1:
+      case 1: {
+        const supportedLanguages = projects.hasOwnProperty(state.project)
+          ? projects[state.project].map(normalizeLanguageCode)
+          : [];
         if (
           state.project !== "" &&
           state.languages.length > 0 &&
           state.languages.length <= 3 &&
           projects.hasOwnProperty(state.project) &&
-          state.languages.every((lang) => projects[state.project].includes(lang))
+          state.languages.every((lang) =>
+            supportedLanguages.includes(normalizeLanguageCode(lang))
+          )
         ) {
           return true;
         }
         return "enter-valid-project-language";
+      }
 
       case 2:
         const sourceFileExt = state.sourceUrl.substring(state.sourceUrl.lastIndexOf(".") + 1);
