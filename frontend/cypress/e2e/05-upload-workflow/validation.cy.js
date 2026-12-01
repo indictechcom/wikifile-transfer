@@ -1,7 +1,7 @@
 // Tests validation rules and error handling across the 5-step multi-language
 // upload workflow introduced in the updated Upload.js.
 
-import { visitHashRoute } from '../../support/utils';
+import { visitHashRoute, selectMuiDropdown } from '../../support/utils';
 
 describe('Upload Workflow: Validations & Errors', () => {
   beforeEach(() => {
@@ -165,5 +165,90 @@ describe('Upload Workflow: Validations & Errors', () => {
 
     // Toast should display the max language error
     cy.contains('You can select a maximum of 3 languages').should('be.visible');
+  });
+
+  it('allows selecting mixed-case language code nds-NL in Wikipedia → advances to step 2', () => {
+    cy.intercept('GET', '**/api/preference', {
+      statusCode: 200,
+      body: { success: true, data: { project: 'wikipedia', lang: '', skip_upload_selection: false }, error: [] }
+    }).as('getPrefsWikipediaEmptyLang');
+    cy.intercept('GET', '**/api/get_wikitext**', { fixture: 'upload/wikitext-template.json' }).as('getWikiText');
+    visitHashRoute('/upload');
+
+    // Step 0: enter a valid URL and advance
+    cy.get('#source-url-input').type('https://en.wikipedia.org/wiki/File:Test.jpg');
+    cy.contains('button', /next/i).click();
+
+    // Step 1: select normalized lowercase option nds-nl (from nds-NL in projects.js)
+    cy.get('#language-autocomplete').click().type('nds-nl');
+    cy.get('[role="listbox"] [role="option"]').contains('nds-nl').click();
+    cy.get('body').type('{esc}');
+    cy.contains('button', /next/i).click();
+
+    // Step 2: target filename step renders for nds-nl
+    cy.contains('label', /Name of the Target file/i).should('be.visible');
+    cy.get('#target-filename-nds-nl').should('be.visible');
+  });
+
+  it('allows selecting mixed-case language code shy-Latn in Wiktionary → advances to step 2', () => {
+    cy.intercept('GET', '**/api/get_wikitext**', { fixture: 'upload/wikitext-template.json' }).as('getWikiText');
+    visitHashRoute('/upload');
+
+    // Step 0: enter a valid URL and advance
+    cy.get('#source-url-input').type('https://en.wikipedia.org/wiki/File:Test.jpg');
+    cy.contains('button', /next/i).click();
+
+    // Step 1: switch project to Wiktionary and select shy-latn (from shy-Latn in projects.js)
+    selectMuiDropdown('Select project', 'Wiktionary');
+    cy.get('#language-autocomplete').click().type('shy-latn');
+    cy.get('[role="listbox"] [role="option"]').contains('shy-latn').click();
+    cy.get('body').type('{esc}');
+    cy.contains('button', /next/i).click();
+
+    // Step 2: target filename step renders for shy-latn
+    cy.contains('label', /Name of the Target file/i).should('be.visible');
+    cy.get('#target-filename-shy-latn').should('be.visible');
+  });
+
+  it('preserves compatibility with saved mixed-case preference (nds-NL) → matches option and advances to step 2', () => {
+    cy.intercept('GET', '**/api/preference', {
+      statusCode: 200,
+      body: { success: true, data: { project: 'wikipedia', lang: 'nds-NL', skip_upload_selection: false }, error: [] }
+    }).as('getPrefsMixedCase');
+    cy.intercept('GET', '**/api/get_wikitext**', { fixture: 'upload/wikitext-template.json' }).as('getWikiText');
+    visitHashRoute('/upload');
+
+    // Step 0: enter a valid URL and advance
+    cy.get('#source-url-input').type('https://en.wikipedia.org/wiki/File:Test.jpg');
+    cy.contains('button', /next/i).click();
+
+    // Step 1: pre-selected chip displays saved preference and filterSelectedOptions matches case-insensitively
+    cy.get('.MuiChip-label').should('contain', 'nds-NL');
+    cy.get('#language-autocomplete').click().type('nds-nl');
+    cy.get('[role="option"]').should('not.exist');
+    cy.get('body').type('{esc}');
+    cy.contains('button', /next/i).click();
+
+    // Step 2: advances cleanly without validation error
+    cy.contains('label', /Name of the Target file/i).should('be.visible');
+    cy.get('#target-filename-nds-NL').should('be.visible');
+  });
+
+  it('rejects invalid language and project combination (shy-Latn in Wikipedia) → shows toast error', () => {
+    cy.intercept('GET', '**/api/preference', {
+      statusCode: 200,
+      body: { success: true, data: { project: 'wikipedia', lang: 'shy-Latn', skip_upload_selection: false }, error: [] }
+    }).as('getPrefsInvalidCombo');
+    visitHashRoute('/upload');
+
+    // Step 0: enter a valid URL and advance
+    cy.get('#source-url-input').type('https://en.wikipedia.org/wiki/File:Test.jpg');
+    cy.contains('button', /next/i).click();
+
+    // Step 1: shy-Latn belongs to Wiktionary, not Wikipedia — validation must reject it
+    cy.contains('label', /select project/i).should('be.visible');
+    cy.contains('button', /next/i).click();
+    cy.contains('Please select a valid project and language').should('be.visible');
+    cy.contains('label', /select project/i).should('be.visible');
   });
 });
