@@ -3,11 +3,24 @@ import requests
 import requests_oauthlib
 import urllib.parse
 import os
-from utils import get_wikitext, getHeader
+from utils import get_wikitext, getHeader, safe_remove_temp
 from celery.utils.log import get_task_logger
 
 # Initialize Celery logger
 logger = get_task_logger(__name__)
+
+
+def _should_preserve_file_for_retry(task, exc):
+    """
+    Preserve the temp file when Celery is about to auto-retry a RequestException;
+    remove it once retries are exhausted or on non-retryable failures.
+    """
+    if isinstance(exc, requests.RequestException):
+        retries = getattr(task.request, "retries", 0) or 0
+        max_retries = task.max_retries if task.max_retries is not None else 3
+        return retries < max_retries
+    return False
+
 
 @app.task(name="tasks.debug_ping")
 def debug_ping():
@@ -29,6 +42,8 @@ def upload_task_item(self, file_path, tr_project, task_item, src_fileext, OAuthO
     Celery task to handle a single language asynchronous transfer.
     """
     self.update_state(state='PROGRESS', meta={'current': 0, 'total': 100})
+    task_id = self.request.id
+    cleanup_file = True
 
     try:
         # 1. Reconstruct OAuth Session
@@ -44,7 +59,6 @@ def upload_task_item(self, file_path, tr_project, task_item, src_fileext, OAuthO
         raw_tr_filename = task_item.get("trfilename", "")
         tr_filename = urllib.parse.unquote(raw_tr_filename).strip()
 
-        task_id = self.request.id
         logger.info(f"[task:{task_id}] Starting async upload for {tr_filename} targeting {lang}.{tr_project}")
 
         add_template = task_item.get("addTemplate", False)
@@ -66,9 +80,14 @@ def upload_task_item(self, file_path, tr_project, task_item, src_fileext, OAuthO
             "format": "json"
         }
 
-        response = requests.get(url=tr_endpoint, params=csrf_param, auth=ses, headers=getHeader())
-        response.raise_for_status()
-        csrf_token = response.json()["query"]["tokens"]["csrftoken"]
+        response = None
+        try:
+            response = requests.get(url=tr_endpoint, params=csrf_param, auth=ses, headers=getHeader())
+            response.raise_for_status()
+            csrf_token = response.json()["query"]["tokens"]["csrftoken"]
+        finally:
+            if response is not None:
+                response.close()
 
         self.update_state(state='PROGRESS', meta={'current': 25, 'total': 100})
 
@@ -87,15 +106,21 @@ def upload_task_item(self, file_path, tr_project, task_item, src_fileext, OAuthO
 
         # POST File Upload Request
         logger.info(f"[task:{task_id}] Executing POST upload for {tr_filename} to {tr_endpoint}")
-        with open(file_path, 'rb') as f:
-            files = {'file': f}
-            upload_resp = requests.post(
-                url=tr_endpoint,
-                files=files,
-                data=upload_param,
-                auth=ses,
-                headers=getHeader()
-            ).json()
+        post_response = None
+        try:
+            with open(file_path, 'rb') as f:
+                files = {'file': f}
+                post_response = requests.post(
+                    url=tr_endpoint,
+                    files=files,
+                    data=upload_param,
+                    auth=ses,
+                    headers=getHeader()
+                )
+                upload_resp = post_response.json()
+        finally:
+            if post_response is not None:
+                post_response.close()
 
         # Catch API-level upload errors embedded in 200 JSON
         if "error" in upload_resp:
@@ -133,8 +158,13 @@ def upload_task_item(self, file_path, tr_project, task_item, src_fileext, OAuthO
         }
 
     except Exception as e:
+        if _should_preserve_file_for_retry(self, e):
+            cleanup_file = False
         logger.error(f"[task:{task_id}] Celery upload_task_item failed: {e}", exc_info=True)
         raise  # Preserves original traceback
+    finally:
+        if cleanup_file:
+            safe_remove_temp(file_path)
 
 @app.task(
     bind=True,
@@ -147,6 +177,7 @@ def upload_task_item(self, file_path, tr_project, task_item, src_fileext, OAuthO
 def upload_image_task(self, file_path, tr_filename, src_fileext, tr_endpoint, OAuthObj):
     task_id = self.request.id
     logger.info(f"[task:{task_id}] Starting standalone async upload for {tr_filename} to {tr_endpoint}")
+    cleanup_file = True
     try:
         ses = requests_oauthlib.OAuth1(
             client_key=OAuthObj["consumer_key"],
@@ -163,8 +194,13 @@ def upload_image_task(self, file_path, tr_filename, src_fileext, tr_endpoint, OA
             "format": "json"
         }
 
-        response = requests.get(url=tr_endpoint, params=csrf_param, auth=ses, headers=getHeader())
-        csrf_token = response.json()["query"]["tokens"]["csrftoken"]
+        csrf_response = None
+        try:
+            csrf_response = requests.get(url=tr_endpoint, params=csrf_param, auth=ses, headers=getHeader())
+            csrf_token = csrf_response.json()["query"]["tokens"]["csrftoken"]
+        finally:
+            if csrf_response is not None:
+                csrf_response.close()
 
         self.update_state(state='PROGRESS', meta={'current': 25, 'total': 100})
 
@@ -177,9 +213,15 @@ def upload_image_task(self, file_path, tr_filename, src_fileext, tr_endpoint, OA
             "ignorewarnings": 1
         }
 
-        with open(file_path, 'rb') as f:
-            files = {'file': f}
-            response = requests.post(url=tr_endpoint, files=files, data=upload_param, auth=ses, headers=getHeader()).json()
+        post_response = None
+        try:
+            with open(file_path, 'rb') as f:
+                files = {'file': f}
+                post_response = requests.post(url=tr_endpoint, files=files, data=upload_param, auth=ses, headers=getHeader())
+                response = post_response.json()
+        finally:
+            if post_response is not None:
+                post_response.close()
 
         self.update_state(state='PROGRESS', meta={'current': 75, 'total': 100})
 
@@ -199,5 +241,10 @@ def upload_image_task(self, file_path, tr_filename, src_fileext, tr_endpoint, OA
             "file_link": file_link
         }
     except Exception as e:
+        if _should_preserve_file_for_retry(self, e):
+            cleanup_file = False
         logger.error(f"[task:{task_id}] Celery upload_image_task failed: {e}", exc_info=True)
         raise
+    finally:
+        if cleanup_file:
+            safe_remove_temp(file_path)

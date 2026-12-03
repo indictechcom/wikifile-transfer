@@ -1,3 +1,6 @@
+import os
+import shutil
+import uuid
 import urllib.parse
 import datetime
 import requests
@@ -7,6 +10,58 @@ import logging
 
 # Initialize module logger
 logger = logging.getLogger(__name__)
+
+TEMP_IMAGES_DIR = "temp_images"
+
+
+def safe_remove_temp(file_path, temp_dir=TEMP_IMAGES_DIR):
+    """
+    Safely delete a temporary file only if it resides inside temp_dir.
+    Idempotent and non-raising so cleanup never masks an upload result.
+    """
+    if not file_path:
+        return False
+
+    try:
+        temp_dir_abs = os.path.realpath(temp_dir)
+        file_path_abs = os.path.realpath(file_path)
+
+        if os.path.commonpath([temp_dir_abs, file_path_abs]) != temp_dir_abs:
+            logger.warning(f"Refusing to remove file outside temp dir: {file_path}")
+            return False
+
+        if file_path_abs == temp_dir_abs:
+            return False
+
+        if os.path.exists(file_path_abs):
+            os.remove(file_path_abs)
+            logger.info(f"Removed temporary file: {file_path}")
+            return True
+    except OSError as e:
+        logger.warning(f"Failed to remove temporary file {file_path}: {e}")
+    return False
+
+
+def create_task_temp_copy(file_path, temp_dir=TEMP_IMAGES_DIR):
+    """
+    Create an isolated per-task temp file path inside temp_dir so concurrent
+    Celery tasks can each clean up their own copy without racing.
+    Falls back to returning file_path unchanged when file_path does not exist
+    (e.g. unit tests with mocked downloads).
+    """
+    if not file_path or not os.path.exists(file_path):
+        return file_path
+
+    os.makedirs(temp_dir, exist_ok=True)
+    base_name = os.path.basename(file_path)
+    stem, ext = os.path.splitext(base_name)
+    task_file_path = os.path.join(temp_dir, f"{stem}_{uuid.uuid4().hex[:8]}{ext}")
+    try:
+        os.link(file_path, task_file_path)
+    except OSError:
+        shutil.copy2(file_path, task_file_path)
+    return task_file_path
+
 
 def download_image(src_project, src_lang, src_filename):
     logger.info(f"Downloading image {src_filename} from {src_lang}.{src_project}.org")
@@ -21,8 +76,10 @@ def download_image(src_project, src_lang, src_filename):
         "iilocalonly": 1
     }
 
+    api_response = None
     try:
-        page = requests.get(url=src_endpoint, params=param, headers=getHeader()).json()['query']['pages']
+        api_response = requests.get(url=src_endpoint, params=param, headers=getHeader())
+        page = api_response.json()['query']['pages']
         image_url = list (page.values()) [0]["imageinfo"][0]["url"]
     except KeyError as e:
         logger.error(f"Image info KeyError for {src_filename}: {e}")
@@ -30,22 +87,36 @@ def download_image(src_project, src_lang, src_filename):
     except Exception as e:
         logger.error(f"Error fetching image details for {src_filename}: {e}")
         return None
+    finally:
+        if api_response is not None:
+            api_response.close()
 
-    # Create a unique file name based on time
+    # Create a unique file name based on time and UUID to avoid collisions
     current_time = str(datetime.datetime.now())
-    get_filename = current_time.replace(':', '_').replace(' ', '_')
+    get_filename = f"{current_time.replace(':', '_').replace(' ', '_')}_{uuid.uuid4().hex[:8]}"
 
+    r = None
+    dest_path = None
     try:
         r = requests.get(image_url, allow_redirects=True, headers=getHeader())
-        filename = get_filename + "." + r.headers.get('content-type').replace('image/', '')
-        with open("temp_images/" + filename, 'wb') as f:
+        content_type = r.headers.get('content-type') or ''
+        ext = content_type.split(';')[0].strip().replace('image/', '') if 'image/' in content_type else 'bin'
+        filename = get_filename + "." + ext
+        os.makedirs(TEMP_IMAGES_DIR, exist_ok=True)
+        dest_path = os.path.join(TEMP_IMAGES_DIR, filename)
+        with open(dest_path, 'wb') as f:
             f.write(r.content)
 
-        logger.info(f"Successfully downloaded to temp_images/{filename}")
+        logger.info(f"Successfully downloaded to {dest_path}")
         return filename
     except Exception as e:
+        if dest_path is not None:
+            safe_remove_temp(dest_path)
         logger.error(f"Failed to download and save image {image_url}: {e}", exc_info=True)
         return None
+    finally:
+        if r is not None:
+            r.close()
 
 
 def process_upload(file_path, tr_filename, src_fileext, tr_endpoint, ses):
@@ -57,12 +128,16 @@ def process_upload(file_path, tr_filename, src_fileext, tr_endpoint, ses):
         "format": "json"
     }
 
+    csrf_response = None
     try:
-        response = requests.get(url=tr_endpoint, params=csrf_param, auth=ses, headers=getHeader())
-        csrf_token = response.json()["query"]["tokens"]["csrftoken"]
+        csrf_response = requests.get(url=tr_endpoint, params=csrf_param, auth=ses, headers=getHeader())
+        csrf_token = csrf_response.json()["query"]["tokens"]["csrftoken"]
     except Exception as e:
         logger.error(f"Failed to fetch CSRF token from {tr_endpoint}: {e}")
         return None
+    finally:
+        if csrf_response is not None:
+            csrf_response.close()
 
     # API Parameter to upload the file
     upload_param = {
@@ -74,13 +149,18 @@ def process_upload(file_path, tr_filename, src_fileext, tr_endpoint, ses):
     }
 
     # Read the file for POST request
+    post_response = None
     try:
         with open(file_path, 'rb') as f:
             files = {'file': f}
-            response = requests.post(url=tr_endpoint, files=files, data=upload_param, auth=ses, headers=getHeader()).json()
+            post_response = requests.post(url=tr_endpoint, files=files, data=upload_param, auth=ses, headers=getHeader())
+            response = post_response.json()
     except Exception as e:
         logger.error(f"POST upload request failed for {tr_filename}: {e}", exc_info=True)
         return None
+    finally:
+        if post_response is not None:
+            post_response.close()
 
     # Try block to get Link and URL
     try:
@@ -115,6 +195,7 @@ def get_localized_wikitext(wikitext, src_endpoint, target_lang):
                         "formatversion": "2"
                     }
 
+                    response = None
                     try:
                         response = requests.get(url=src_endpoint, params=lang_param, headers=getHeader())
                         response.raise_for_status()
@@ -127,6 +208,9 @@ def get_localized_wikitext(wikitext, src_endpoint, target_lang):
                     except Exception as e:
                         logger.warning(f"Error fetching langlinks for {article_title}: {e}")
                         return str(wikicode)
+                    finally:
+                        if response is not None:
+                            response.close()
 
     return str(wikicode)
 
@@ -145,9 +229,14 @@ def get_wikitext(article_name, tr_endpoint, ses):
         "formatversion": "2"
     }
 
-    response = requests.get(url=tr_endpoint, params=params, auth=ses, headers=getHeader())
-    response.raise_for_status()
-    data = response.json()
+    response = None
+    try:
+        response = requests.get(url=tr_endpoint, params=params, auth=ses, headers=getHeader())
+        response.raise_for_status()
+        data = response.json()
+    finally:
+        if response is not None:
+            response.close()
 
     if "error" in data:
         error_info = data["error"].get("info", "Failed to fetch wikitext")
@@ -183,9 +272,14 @@ def process_task_item(file_path, tr_project, task_item, src_fileext, ses):
         "format": "json"
     }
 
-    response = requests.get(url=tr_endpoint, params=csrf_param, auth=ses, headers=getHeader())
-    response.raise_for_status()
-    csrf_token = response.json()["query"]["tokens"]["csrftoken"]
+    csrf_response = None
+    try:
+        csrf_response = requests.get(url=tr_endpoint, params=csrf_param, auth=ses, headers=getHeader())
+        csrf_response.raise_for_status()
+        csrf_token = csrf_response.json()["query"]["tokens"]["csrftoken"]
+    finally:
+        if csrf_response is not None:
+            csrf_response.close()
 
     upload_param = {
         "action": "upload",
@@ -198,15 +292,21 @@ def process_task_item(file_path, tr_project, task_item, src_fileext, ses):
     if add_template and page_content:
         upload_param["text"] = page_content
 
-    with open(file_path, 'rb') as f:
-        files = {'file': f}
-        upload_resp = requests.post(
-            url=tr_endpoint,
-            files=files,
-            data=upload_param,
-            auth=ses,
-            headers=getHeader()
-        ).json()
+    post_response = None
+    try:
+        with open(file_path, 'rb') as f:
+            files = {'file': f}
+            post_response = requests.post(
+                url=tr_endpoint,
+                files=files,
+                data=upload_param,
+                auth=ses,
+                headers=getHeader()
+            )
+            upload_resp = post_response.json()
+    finally:
+        if post_response is not None:
+            post_response.close()
 
     if "error" in upload_resp:
         api_err = upload_resp["error"].get("info", str(upload_resp["error"]))
