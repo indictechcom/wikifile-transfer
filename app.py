@@ -20,7 +20,16 @@ from model import db, User
 from celeryWorker import app as celery_app
 from tasks import upload_image_task, upload_task_item, debug_ping
 from celery.result import AsyncResult
-from utils import download_image, get_localized_wikitext, getHeader, process_upload, process_task_item
+from utils import (
+    download_image,
+    get_localized_wikitext,
+    getHeader,
+    process_upload,
+    process_task_item,
+    safe_remove_temp,
+    create_task_temp_copy,
+    TEMP_IMAGES_DIR,
+)
 
 # Configure logging
 class RequestFormatter(logging.Formatter):
@@ -127,52 +136,58 @@ def upload():
 
         # Downloading the source file and getting saved file name
         downloaded_filename = download_image(src_project, src_lang, src_filename)
+        file_path = os.path.join(TEMP_IMAGES_DIR, downloaded_filename) if downloaded_filename else None
+        cleanup_in_route = True
 
-        # Getting Target Details
-        tr_project = data.get('trproject')
-        tr_lang = data.get('trlang')
-        tr_filename = data.get('trfilename')
-        tr_filename = urllib.parse.unquote(tr_filename)
-        tr_endpoint = "https://" + tr_lang + "." + tr_project + ".org/w/api.php"
+        try:
+            # Getting Target Details
+            tr_project = data.get('trproject')
+            tr_lang = data.get('trlang')
+            tr_filename = data.get('trfilename')
+            tr_filename = urllib.parse.unquote(tr_filename) if tr_filename is not None else None
+            tr_endpoint = "https://" + tr_lang + "." + tr_project + ".org/w/api.php"
 
-        # Authenticate Session
-        ses = authenticated_session()
+            # Authenticate Session
+            ses = authenticated_session()
 
-        # Check whether we have enough data or not
-        if None not in (downloaded_filename, tr_filename, src_fileext, ses):
-            file_path = 'temp_images/' + downloaded_filename
-            file_size = os.path.getsize(file_path)
+            # Check whether we have enough data or not
+            if None not in (downloaded_filename, tr_filename, src_fileext, ses):
+                file_size = os.path.getsize(file_path)
 
-            if file_size < 50 * 1024 * 1024:  # 50 MB
-                app.logger.info(f"Processing file synchronously: {tr_filename} ({file_size} bytes) to {tr_lang}.{tr_project}")
-                # Process synchronously
-                resp = process_upload(file_path, tr_filename, src_fileext, tr_endpoint, ses)
-                if resp is None:
-                    app.logger.error(f"Synchronous upload failed for {tr_filename} to {tr_lang}.{tr_project}")
-                    return jsonify({"success": False, "data": {}, "errors": ["Upload failed"]}), 500
+                if file_size < 50 * 1024 * 1024:  # 50 MB
+                    app.logger.info(f"Processing file synchronously: {tr_filename} ({file_size} bytes) to {tr_lang}.{tr_project}")
+                    # Process synchronously
+                    resp = process_upload(file_path, tr_filename, src_fileext, tr_endpoint, ses)
+                    if resp is None:
+                        app.logger.error(f"Synchronous upload failed for {tr_filename} to {tr_lang}.{tr_project}")
+                        return jsonify({"success": False, "data": {}, "errors": ["Upload failed"]}), 500
 
-                resp["source"] = src_url
-                app.logger.info(f"Upload successful for {tr_filename} to {tr_lang}.{tr_project}")
-                return jsonify({
-                    "success": True,
-                    "data": resp,
-                    "errors": []
-                }), 200
+                    resp["source"] = src_url
+                    app.logger.info(f"Upload successful for {tr_filename} to {tr_lang}.{tr_project}")
+                    return jsonify({
+                        "success": True,
+                        "data": resp,
+                        "errors": []
+                    }), 200
+                else:
+                    app.logger.info(f"File size {file_size} exceeds 50MB, dispatching to Celery: {tr_filename} to {tr_lang}.{tr_project}")
+                    # Process asynchronously using Celery
+                    OAuthObj = {
+                        "consumer_key": CONSUMER_KEY,
+                        "consumer_secret": CONSUMER_SECRET,
+                        "key": session['mwoauth_access_token']['key'],
+                        "secret": session['mwoauth_access_token']['secret']
+                    }
+                    task = upload_image_task.delay(file_path, tr_filename, src_fileext, tr_endpoint, OAuthObj)
+                    cleanup_in_route = False
+                    app.logger.info(f"Dispatched async upload task {task.id} for {tr_filename} to {tr_lang}.{tr_project}")
+                    return jsonify({"success": True, "task_id": task.id}), 202
             else:
-                app.logger.info(f"File size {file_size} exceeds 50MB, dispatching to Celery: {tr_filename} to {tr_lang}.{tr_project}")
-                # Process asynchronously using Celery
-                OAuthObj = {
-                    "consumer_key": CONSUMER_KEY,
-                    "consumer_secret": CONSUMER_SECRET,
-                    "key": session['mwoauth_access_token']['key'],
-                    "secret": session['mwoauth_access_token']['secret']
-                }
-                task = upload_image_task.delay(file_path, tr_filename, src_fileext, tr_endpoint, OAuthObj)
-                app.logger.info(f"Dispatched async upload task {task.id} for {tr_filename} to {tr_lang}.{tr_project}")
-                return jsonify({"success": True, "task_id": task.id}), 202
-        else:
-            app.logger.warning("Upload failed: Missing required data parameters or unauthorized session")
-            return jsonify({"success": False, "data": {}, "errors": ["Not enough data"]}), 400
+                app.logger.warning("Upload failed: Missing required data parameters or unauthorized session")
+                return jsonify({"success": False, "data": {}, "errors": ["Not enough data"]}), 400
+        finally:
+            if cleanup_in_route and file_path:
+                safe_remove_temp(file_path)
     else:
         return jsonify({"success": False, "data": {}, "errors": ["Invalid Request"]}), 400
 
@@ -196,54 +211,74 @@ def upload_multi():
 
         # Downloading the source file and getting saved file name
         downloaded_filename = download_image(src_project, src_lang, src_filename)
+        file_path = os.path.join(TEMP_IMAGES_DIR, downloaded_filename) if downloaded_filename else None
+        cleanup_in_route = True
 
-        # Getting Target Details
-        tr_project = data.get('trproject')
-        tasks = data.get('tasks', [])
+        try:
+            # Getting Target Details
+            tr_project = data.get('trproject')
+            tasks = data.get('tasks', [])
 
-        # Authenticate Session
-        ses = authenticated_session()
+            # Authenticate Session
+            ses = authenticated_session()
 
-        # Check whether we have enough data or not
-        if None not in (downloaded_filename, tr_project, src_fileext, ses) and len(tasks) > 0:
-            file_path = 'temp_images/' + downloaded_filename
-            file_size = os.path.getsize(file_path)
-            num_transfers = len(tasks)
+            # Check whether we have enough data or not
+            if None not in (downloaded_filename, tr_project, src_fileext, ses) and len(tasks) > 0:
+                file_size = os.path.getsize(file_path)
+                num_transfers = len(tasks)
 
-            # Process synchronously if only 1 target and file is lightweight
-            if file_size < 50 * 1024 * 1024 and num_transfers == 1:
-                task_item = tasks[0]
-                lang = task_item.get("lang")
-
-                app.logger.info(f"Processing single target multi-task synchronously: {lang}.{tr_project}")
-                try:
-                    resp = process_task_item(file_path, tr_project, task_item, src_fileext, ses)
-                    app.logger.info(f"Multi-upload successful for {lang}.{tr_project}")
-                    return jsonify({"status": "SUCCESS", "lang": lang, "data": {lang: resp}}), 200
-                except Exception as e:
-                    app.logger.error(f"Multi-upload synchronous failure for {lang}: {e}", exc_info=True)
-                    return jsonify({"status": "FAILURE", "lang": lang, "errors": [str(e)]}), 500
-            else:
-                app.logger.info(f"Dispatching {num_transfers} multi-upload tasks to Celery")
-                # Process asynchronously using Celery for multiple transfers
-                OAuthObj = {
-                    "consumer_key": CONSUMER_KEY,
-                    "consumer_secret": CONSUMER_SECRET,
-                    "key": session['mwoauth_access_token']['key'],
-                    "secret": session['mwoauth_access_token']['secret']
-                }
-
-                pending_tasks = {}
-                for task_item in tasks:
+                # Process synchronously if only 1 target and file is lightweight
+                if file_size < 50 * 1024 * 1024 and num_transfers == 1:
+                    task_item = tasks[0]
                     lang = task_item.get("lang")
-                    task = upload_task_item.delay(file_path, tr_project, task_item, src_fileext, OAuthObj)
-                    pending_tasks[lang] = task.id
-                    app.logger.info(f"Dispatched async task {task.id} for {lang}.{tr_project}")
 
-                return jsonify({"status": "PENDING", "tasks": pending_tasks}), 202
-        else:
-            app.logger.warning("Upload multi failed: Missing required data parameters or missing tasks")
-            return jsonify({"status": "FAILURE", "errors": ["Not enough data or missing tasks"]}), 400
+                    app.logger.info(f"Processing single target multi-task synchronously: {lang}.{tr_project}")
+                    try:
+                        resp = process_task_item(file_path, tr_project, task_item, src_fileext, ses)
+                        app.logger.info(f"Multi-upload successful for {lang}.{tr_project}")
+                        return jsonify({"status": "SUCCESS", "lang": lang, "data": {lang: resp}}), 200
+                    except Exception as e:
+                        app.logger.error(f"Multi-upload synchronous failure for {lang}: {e}", exc_info=True)
+                        return jsonify({"status": "FAILURE", "lang": lang, "errors": [str(e)]}), 500
+                else:
+                    app.logger.info(f"Dispatching {num_transfers} multi-upload tasks to Celery")
+                    # Process asynchronously using Celery for multiple transfers
+                    OAuthObj = {
+                        "consumer_key": CONSUMER_KEY,
+                        "consumer_secret": CONSUMER_SECRET,
+                        "key": session['mwoauth_access_token']['key'],
+                        "secret": session['mwoauth_access_token']['secret']
+                    }
+
+                    pending_tasks = {}
+                    if num_transfers == 1:
+                        task_item = tasks[0]
+                        lang = task_item.get("lang")
+                        task = upload_task_item.delay(file_path, tr_project, task_item, src_fileext, OAuthObj)
+                        cleanup_in_route = False
+                        pending_tasks[lang] = task.id
+                        app.logger.info(f"Dispatched async task {task.id} for {lang}.{tr_project}")
+                    else:
+                        # Isolate one temp file copy/link per Celery task so tasks do not race on cleanup
+                        for task_item in tasks:
+                            lang = task_item.get("lang")
+                            task_file_path = create_task_temp_copy(file_path)
+                            try:
+                                task = upload_task_item.delay(task_file_path, tr_project, task_item, src_fileext, OAuthObj)
+                            except Exception:
+                                if task_file_path != file_path:
+                                    safe_remove_temp(task_file_path)
+                                raise
+                            pending_tasks[lang] = task.id
+                            app.logger.info(f"Dispatched async task {task.id} for {lang}.{tr_project}")
+
+                    return jsonify({"status": "PENDING", "tasks": pending_tasks}), 202
+            else:
+                app.logger.warning("Upload multi failed: Missing required data parameters or missing tasks")
+                return jsonify({"status": "FAILURE", "errors": ["Not enough data or missing tasks"]}), 400
+        finally:
+            if cleanup_in_route and file_path:
+                safe_remove_temp(file_path)
     else:
         return jsonify({"status": "FAILURE", "errors": ["Invalid Request"]}), 400
 

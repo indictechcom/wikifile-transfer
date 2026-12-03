@@ -1,6 +1,7 @@
 """
 Functional tests for the Flask API routes.
 """
+import os
 from unittest.mock import patch, MagicMock
 
 
@@ -734,3 +735,197 @@ def test_404_handler(client):
     data = response.get_json()
     assert data['success'] is False
     assert 'Resource not found' in data['errors'][0]
+
+
+def test_upload_sync_cleans_temp_file_on_success(client, tmp_path, monkeypatch):
+    """
+    GIVEN a real downloaded temp file in temp_images/
+    WHEN /api/upload completes a synchronous upload successfully
+    THEN the temp file is deleted and temp_images/ is empty
+    """
+    monkeypatch.chdir(tmp_path)
+    temp_dir = tmp_path / "temp_images"
+    temp_dir.mkdir()
+    temp_file = temp_dir / "sync_success.png"
+    temp_file.write_bytes(b"png-bytes")
+
+    with patch('app.authenticated_session', return_value=MagicMock()), \
+         patch('app.download_image', return_value='sync_success.png'), \
+         patch('app.process_upload', return_value={
+             'wikipage_url': 'https://fr.wikipedia.org/wiki/File:Test.png',
+             'file_link': 'https://upload.wikimedia.org/test.png',
+         }):
+        response = client.post('/api/upload', json={
+            'srcUrl': 'https://en.wikipedia.org/wiki/File:Test.png',
+            'trproject': 'wikipedia',
+            'trlang': 'fr',
+            'trfilename': 'TestFile',
+        })
+
+    assert response.status_code == 200
+    assert list(temp_dir.iterdir()) == []
+
+
+def test_upload_sync_cleans_temp_file_on_failure(client, tmp_path, monkeypatch):
+    """
+    GIVEN a real downloaded temp file in temp_images/
+    WHEN /api/upload fails during synchronous upload
+    THEN the temp file is still deleted and temp_images/ is empty
+    """
+    monkeypatch.chdir(tmp_path)
+    temp_dir = tmp_path / "temp_images"
+    temp_dir.mkdir()
+    temp_file = temp_dir / "sync_fail.png"
+    temp_file.write_bytes(b"png-bytes")
+
+    with patch('app.authenticated_session', return_value=MagicMock()), \
+         patch('app.download_image', return_value='sync_fail.png'), \
+         patch('app.process_upload', return_value=None):
+        response = client.post('/api/upload', json={
+            'srcUrl': 'https://en.wikipedia.org/wiki/File:Test.png',
+            'trproject': 'wikipedia',
+            'trlang': 'fr',
+            'trfilename': 'TestFile',
+        })
+
+    assert response.status_code == 500
+    assert list(temp_dir.iterdir()) == []
+
+
+def test_upload_cleans_temp_file_on_missing_session(client, tmp_path, monkeypatch):
+    """
+    GIVEN download_image wrote a temp file before session check fails
+    WHEN /api/upload returns 400 due to missing auth session
+    THEN the downloaded temp file is cleaned up
+    """
+    monkeypatch.chdir(tmp_path)
+    temp_dir = tmp_path / "temp_images"
+    temp_dir.mkdir()
+    temp_file = temp_dir / "unauth.png"
+    temp_file.write_bytes(b"png-bytes")
+
+    with patch('app.authenticated_session', return_value=None), \
+         patch('app.download_image', return_value='unauth.png'):
+        response = client.post('/api/upload', json={
+            'srcUrl': 'https://en.wikipedia.org/wiki/File:Test.png',
+            'trproject': 'wikipedia',
+            'trlang': 'fr',
+            'trfilename': 'TestFile',
+        })
+
+    assert response.status_code == 400
+    assert list(temp_dir.iterdir()) == []
+
+
+def test_upload_async_preserves_temp_file_for_celery(client, tmp_path, monkeypatch):
+    """
+    GIVEN a file exceeding 50MB dispatched to Celery
+    WHEN /api/upload returns 202
+    THEN the temp file is NOT deleted by the route so Celery can read it
+    """
+    monkeypatch.chdir(tmp_path)
+    temp_dir = tmp_path / "temp_images"
+    temp_dir.mkdir()
+    temp_file = temp_dir / "large.png"
+    temp_file.write_bytes(b"large-bytes")
+
+    with client.session_transaction() as sess:
+        sess['mwoauth_access_token'] = {'key': 'mock_key', 'secret': 'mock_secret'}
+
+    mock_task = MagicMock()
+    mock_task.id = 'async-task-1'
+
+    with patch('app.authenticated_session', return_value=MagicMock()), \
+         patch('app.download_image', return_value='large.png'), \
+         patch('os.path.getsize', return_value=60 * 1024 * 1024), \
+         patch('app.upload_image_task') as mock_upload_task:
+        mock_upload_task.delay.return_value = mock_task
+        response = client.post('/api/upload', json={
+            'srcUrl': 'https://en.wikipedia.org/wiki/File:Large.png',
+            'trproject': 'wikipedia',
+            'trlang': 'fr',
+            'trfilename': 'LargeFile',
+        })
+
+    assert response.status_code == 202
+    assert temp_file.exists()
+
+
+def test_upload_multi_sync_cleans_temp_file_on_success_and_failure(client, tmp_path, monkeypatch):
+    """
+    GIVEN a real temp file for single-target /api/upload_multi
+    WHEN synchronous upload succeeds or raises
+    THEN the temp file is deleted in both outcomes
+    """
+    monkeypatch.chdir(tmp_path)
+    temp_dir = tmp_path / "temp_images"
+    temp_dir.mkdir()
+
+    ok_file = temp_dir / "multi_ok.png"
+    ok_file.write_bytes(b"png-bytes")
+    with patch('app.authenticated_session', return_value=MagicMock()), \
+         patch('app.download_image', return_value='multi_ok.png'), \
+         patch('app.process_task_item', return_value={'wikipage_url': 'u', 'file_link': 'l'}):
+        resp_ok = client.post('/api/upload_multi', json={
+            'srcUrl': 'https://en.wikipedia.org/wiki/File:Test.png',
+            'trproject': 'wikipedia',
+            'tasks': [{'lang': 'fr', 'trfilename': 'TestFile'}],
+        })
+    assert resp_ok.status_code == 200
+    assert list(temp_dir.iterdir()) == []
+
+    fail_file = temp_dir / "multi_fail.png"
+    fail_file.write_bytes(b"png-bytes")
+    with patch('app.authenticated_session', return_value=MagicMock()), \
+         patch('app.download_image', return_value='multi_fail.png'), \
+         patch('app.process_task_item', side_effect=RuntimeError("boom")):
+        resp_fail = client.post('/api/upload_multi', json={
+            'srcUrl': 'https://en.wikipedia.org/wiki/File:Test.png',
+            'trproject': 'wikipedia',
+            'tasks': [{'lang': 'fr', 'trfilename': 'TestFile'}],
+        })
+    assert resp_fail.status_code == 500
+    assert list(temp_dir.iterdir()) == []
+
+
+def test_upload_multi_async_isolates_per_task_temp_files(client, tmp_path, monkeypatch):
+    """
+    GIVEN multiple targets dispatched asynchronously via /api/upload_multi
+    WHEN Celery tasks are queued
+    THEN each task receives its own independent file path inside temp_images/ and the original is cleaned up
+    """
+    monkeypatch.chdir(tmp_path)
+    temp_dir = tmp_path / "temp_images"
+    temp_dir.mkdir()
+    orig_file = temp_dir / "shared.png"
+    orig_file.write_bytes(b"shared-content")
+
+    with client.session_transaction() as sess:
+        sess['mwoauth_access_token'] = {'key': 'mock_key', 'secret': 'mock_secret'}
+
+    mock_fr = MagicMock()
+    mock_fr.id = 'fr-1'
+    mock_de = MagicMock()
+    mock_de.id = 'de-2'
+
+    with patch('app.authenticated_session', return_value=MagicMock()), \
+         patch('app.download_image', return_value='shared.png'), \
+         patch('app.upload_task_item') as mock_task:
+        mock_task.delay.side_effect = [mock_fr, mock_de]
+        response = client.post('/api/upload_multi', json={
+            'srcUrl': 'https://en.wikipedia.org/wiki/File:Test.png',
+            'trproject': 'wikipedia',
+            'tasks': [
+                {'lang': 'fr', 'trfilename': 'Test_FR'},
+                {'lang': 'de', 'trfilename': 'Test_DE'},
+            ],
+        })
+
+    assert response.status_code == 202
+    assert not orig_file.exists()
+    dispatched_paths = [call.args[0] for call in mock_task.delay.call_args_list]
+    assert len(dispatched_paths) == 2
+    assert dispatched_paths[0] != dispatched_paths[1]
+    for p in dispatched_paths:
+        assert (tmp_path / p).exists() or os.path.exists(p)
+

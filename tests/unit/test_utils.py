@@ -394,3 +394,96 @@ class TestProcessTaskItem:
                 process_task_item(
                     'temp_images/test.png', 'wikipedia', task_item, 'png', MagicMock()
                 )
+
+
+class TestTempFileCleanup:
+    def test_safe_remove_temp_deletes_file_inside_temp_dir(self, tmp_path):
+        """
+        GIVEN a temporary file located inside temp_dir
+        WHEN safe_remove_temp is called
+        THEN the file is removed and True is returned
+        """
+        from utils import safe_remove_temp
+
+        temp_dir = tmp_path / "temp_images"
+        temp_dir.mkdir()
+        target = temp_dir / "sample.png"
+        target.write_bytes(b"data")
+
+        assert safe_remove_temp(str(target), temp_dir=str(temp_dir)) is True
+        assert not target.exists()
+
+    def test_safe_remove_temp_refuses_path_outside_temp_dir(self, tmp_path):
+        """
+        GIVEN a file path outside temp_dir (path traversal attempt)
+        WHEN safe_remove_temp is called
+        THEN the file is NOT deleted and False is returned
+        """
+        from utils import safe_remove_temp
+
+        temp_dir = tmp_path / "temp_images"
+        temp_dir.mkdir()
+        outside_file = tmp_path / "important.txt"
+        outside_file.write_text("keep me")
+
+        traversal_path = str(temp_dir / ".." / "important.txt")
+        assert safe_remove_temp(traversal_path, temp_dir=str(temp_dir)) is False
+        assert outside_file.exists()
+
+    def test_safe_remove_temp_handles_missing_and_oserror(self, tmp_path):
+        """
+        GIVEN a missing file path or an OSError during os.remove
+        WHEN safe_remove_temp is called
+        THEN it does not raise and returns False
+        """
+        from utils import safe_remove_temp
+
+        temp_dir = tmp_path / "temp_images"
+        temp_dir.mkdir()
+        missing = temp_dir / "missing.png"
+
+        assert safe_remove_temp(str(missing), temp_dir=str(temp_dir)) is False
+        assert safe_remove_temp(None, temp_dir=str(temp_dir)) is False
+
+        existing = temp_dir / "locked.png"
+        existing.write_bytes(b"locked")
+        with patch('utils.os.remove', side_effect=PermissionError("locked")):
+            assert safe_remove_temp(str(existing), temp_dir=str(temp_dir)) is False
+        assert existing.exists()
+
+    def test_download_image_cleans_partial_file_and_closes_responses(self, tmp_path, monkeypatch):
+        """
+        GIVEN download_image encounters a write error mid-download
+        WHEN the write fails
+        THEN any partially created temp file is removed and HTTP responses are closed
+        """
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "temp_images").mkdir()
+
+        mock_api_response = MagicMock()
+        mock_api_response.json.return_value = {
+            'query': {'pages': {'1': {'imageinfo': [{'url': 'https://example.com/a.png'}]}}}
+        }
+        mock_image_response = MagicMock()
+        mock_image_response.content = b'partial'
+        mock_image_response.headers = {'content-type': 'image/png'}
+
+        real_open = open
+
+        def failing_write_open(path, mode='r', *args, **kwargs):
+            handle = real_open(path, mode, *args, **kwargs)
+            if 'w' in mode:
+                def raise_on_write(_data):
+                    raise IOError("disk full")
+                handle.write = raise_on_write
+            return handle
+
+        with patch('utils.requests.get', side_effect=[mock_api_response, mock_image_response]), \
+             patch('builtins.open', side_effect=failing_write_open):
+            result = download_image('wikipedia', 'en', 'File:Fail.png')
+
+        assert result is None
+        assert list((tmp_path / "temp_images").iterdir()) == []
+        mock_api_response.close.assert_called_once()
+        mock_image_response.close.assert_called_once()
+
