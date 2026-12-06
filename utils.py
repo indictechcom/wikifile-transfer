@@ -1,3 +1,4 @@
+import re
 import urllib.parse
 import datetime
 import requests
@@ -241,3 +242,36 @@ def getHeader():
     return {
         'User-Agent': agent
     }
+
+
+WIKI_URL_PATTERN = re.compile(
+    r"^(?:https?://)?([a-z0-9]+(?:-[a-z0-9]+)*)\.([a-z0-9]+)\.org/wiki/([^?#]+)",
+    re.IGNORECASE,
+)
+
+
+def parse_wiki_url(url):
+    """
+    Parses a Wikimedia page URL into (lang, project, filename).
+
+    Supports single-label and hyphenated language subdomains (e.g.,
+    'be-tarask', 'nds-nl', 'jv-x-bms'). Returns None if the URL is invalid.
+    """
+    if not url or not isinstance(url, str):
+        return None
+
+    stripped = url.strip()
+    if stripped.lower().startswith(("http%3a", "https%3a")):
+        stripped = urllib.parse.unquote(stripped)
+
+    match = WIKI_URL_PATTERN.match(stripped)
+    if not match:
+        return None
+
+    lang = match.group(1).lower()
+    project = match.group(2).lower()
+    filename = urllib.parse.unquote(match.group(3)).split("/")[-1].strip()
+    if not filename:
+        return None
+
+    return lang, project, filename

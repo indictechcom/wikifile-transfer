@@ -18,20 +18,32 @@ export function properCase(str) {
 
 export function parseSourceUrl(url) {
   try {
-    // Decode the URL in case it contains URL-encoded characters
-    const decodedUrl = decodeURIComponent(url);
+    if (typeof url !== "string") {
+      throw new Error("Invalid URL");
+    }
 
-    const match = decodedUrl.match(/(\w+)\.(\w+)\.org\/wiki\//);
+    let normalizedUrl = url.trim();
+    if (/^https?%3A/i.test(normalizedUrl)) {
+      normalizedUrl = decodeURIComponent(normalizedUrl);
+    }
+
+    const match = normalizedUrl.match(
+      /^(?:https?:\/\/)?([a-z0-9]+(?:-[a-z0-9]+)*)\.([a-z0-9]+)\.org\/wiki\/([^?#]+)/i
+    );
     if (!match) {
       throw new Error("URL pattern does not match");
     }
 
-    const srcLang = match[1]; 
-    const srcProject = match[2];
-    const srcFileName = decodedUrl.split("/").pop();
+    const srcLang = match[1].toLowerCase();
+    const srcProject = match[2].toLowerCase();
+    const srcFileName = decodeURIComponent(match[3]).split("/").pop().trim();
+
+    if (!srcFileName) {
+      throw new Error("Missing file name");
+    }
 
     return { srcLang, srcProject, srcFileName };
   } catch (error) {
     return false;
   }
-};
+}

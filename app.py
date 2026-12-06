@@ -12,7 +12,6 @@ import requests_oauthlib
 import requests
 import os
 import yaml
-import re
 import subprocess
 import urllib.parse
 from sqlalchemy import text
@@ -20,7 +19,7 @@ from model import db, User
 from celeryWorker import app as celery_app
 from tasks import upload_image_task, upload_task_item, debug_ping
 from celery.result import AsyncResult
-from utils import download_image, get_localized_wikitext, getHeader, process_upload, process_task_item
+from utils import download_image, get_localized_wikitext, getHeader, process_upload, process_task_item, parse_wiki_url
 
 # Configure logging
 class RequestFormatter(logging.Formatter):
@@ -111,19 +110,16 @@ def index():
 def upload():
     if request.method == 'POST':
         app.logger.info("Initiating single file upload process")
-        data = request.get_json()
-        src_url = urllib.parse.unquote(data.get('srcUrl'))
-
-        try:
-            match = re.findall(r"(\w+)\.(\w+)\.org/wiki/", src_url)
-            src_project = match[0][1]
-            src_lang = match[0][0]
-        except IndexError:
-            app.logger.warning(f"Invalid source URL provided: {src_url}")
+        data = request.get_json() or {}
+        raw_src_url = data.get('srcUrl') or ''
+        parsed = parse_wiki_url(raw_src_url)
+        if parsed is None:
+            app.logger.warning(f"Invalid source URL provided: {raw_src_url}")
             return jsonify({"success": False, "data": {}, "errors": ["Invalid source URL"]}), 400
 
-        src_filename = src_url.split('/')[-1]
-        src_fileext = src_filename.split('.')[-1]
+        src_url = urllib.parse.unquote(raw_src_url)
+        src_lang, src_project, src_filename = parsed
+        src_fileext = src_filename.rsplit('.', 1)[-1] if '.' in src_filename else ''
 
         # Downloading the source file and getting saved file name
         downloaded_filename = download_image(src_project, src_lang, src_filename)
@@ -181,18 +177,15 @@ def upload():
 def upload_multi():
     if request.method == 'POST':
         app.logger.info("Initiating multi-file upload process")
-        data = request.get_json()
-        src_url = urllib.parse.unquote(data.get('srcUrl', ''))
-        match = re.findall(r"(\w+)\.(\w+)\.org/wiki/", src_url)
-
-        if not match:
-            app.logger.warning(f"Invalid source URL provided: {src_url}")
+        data = request.get_json() or {}
+        raw_src_url = data.get('srcUrl') or ''
+        parsed = parse_wiki_url(raw_src_url)
+        if parsed is None:
+            app.logger.warning(f"Invalid source URL provided: {raw_src_url}")
             return jsonify({"status": "FAILURE", "errors": ["Invalid source URL"]}), 400
 
-        src_project = match[0][1]
-        src_lang = match[0][0]
-        src_filename = src_url.split('/')[-1]
-        src_fileext = src_filename.split('.')[-1]
+        src_lang, src_project, src_filename = parsed
+        src_fileext = src_filename.rsplit('.', 1)[-1] if '.' in src_filename else ''
 
         # Downloading the source file and getting saved file name
         downloaded_filename = download_image(src_project, src_lang, src_filename)
@@ -397,15 +390,16 @@ def get_wikitext():
 @app.route('/api/edit_page', methods=['POST'])
 def editPage():
     if request.method == 'POST':
-        data = request.get_json()
-        targetUrl = data.get('targetUrl')
+        data = request.get_json() or {}
+        targetUrl = data.get('targetUrl') or ''
         content = data.get('content')
 
-        match = re.findall(r"(\w+)\.(\w+)\.org/wiki/", targetUrl)
+        parsed = parse_wiki_url(targetUrl)
+        if parsed is None:
+            app.logger.warning(f"Invalid target URL provided: {targetUrl}")
+            return jsonify({"success": False, "data": {}, "errors": ["Invalid target URL"]}), 400
 
-        target_project = match[0][1]
-        target_lang = match[0][0]
-        target_filename = targetUrl.split('/')[-1]
+        target_lang, target_project, target_filename = parsed
 
         target_endpoint = "https://" + target_lang + "." + target_project + ".org/w/api.php"
 

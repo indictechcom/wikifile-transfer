@@ -734,3 +734,100 @@ def test_404_handler(client):
     data = response.get_json()
     assert data['success'] is False
     assert 'Resource not found' in data['errors'][0]
+
+
+def test_upload_hyphenated_source_subdomain(client):
+    """
+    GIVEN a Flask application with mocked download and upload functions
+    WHEN '/api/upload' is POSTed with a hyphenated wiki subdomain URL
+    THEN check that src_lang and src_project are parsed correctly and upload succeeds
+    """
+    with patch('app.authenticated_session', return_value=MagicMock()), \
+         patch('app.download_image', return_value='mock_file.png') as mock_download, \
+         patch('os.path.getsize', return_value=1024), \
+         patch('app.process_upload') as mock_process:
+
+        mock_process.return_value = {
+            'wikipage_url': 'https://fr.wikipedia.org/wiki/File:Test.png',
+            'file_link': 'https://upload.wikimedia.org/test.png'
+        }
+
+        response = client.post('/api/upload', json={
+            'srcUrl': 'https://be-tarask.wikipedia.org/wiki/File:Test.png',
+            'trproject': 'wikipedia',
+            'trlang': 'fr',
+            'trfilename': 'TestFile'
+        })
+
+    assert response.status_code == 200
+    mock_download.assert_called_once_with('wikipedia', 'be-tarask', 'File:Test.png')
+
+
+def test_upload_multi_hyphenated_source_subdomain(client):
+    """
+    GIVEN a Flask application with mocked dependencies
+    WHEN '/api/upload_multi' is POSTed with a hyphenated wiki subdomain URL
+    THEN check that src_lang and src_project are parsed correctly and upload succeeds
+    """
+    with patch('app.authenticated_session', return_value=MagicMock()), \
+         patch('app.download_image', return_value='mock.png') as mock_download, \
+         patch('os.path.getsize', return_value=1024), \
+         patch('app.process_task_item') as mock_process:
+
+        mock_process.return_value = {
+            'wikipage_url': 'https://fr.wikipedia.org/wiki/File:Test.png',
+            'file_link': 'https://upload.wikimedia.org/test.png',
+            'wikitext_fetch_success': None,
+            'wikitext': None
+        }
+
+        response = client.post('/api/upload_multi', json={
+            'srcUrl': 'https://nds-nl.wikipedia.org/wiki/File:Test.png',
+            'trproject': 'wikipedia',
+            'tasks': [{'lang': 'fr', 'trfilename': 'TestFile'}]
+        })
+
+    assert response.status_code == 200
+    mock_download.assert_called_once_with('wikipedia', 'nds-nl', 'File:Test.png')
+
+
+def test_edit_page_invalid_url(client):
+    """
+    GIVEN a Flask application configured for testing
+    WHEN '/api/edit_page' is POSTed with an invalid targetUrl
+    THEN check that a '400' status code is returned
+    """
+    response = client.post('/api/edit_page', json={
+        'targetUrl': 'https://invalid-url.com/not-wiki',
+        'content': 'test content'
+    })
+    assert response.status_code == 400
+    data = response.get_json()
+    assert data['success'] is False
+
+
+def test_edit_page_hyphenated_subdomain(client):
+    """
+    GIVEN a Flask application with mocked MediaWiki API responses
+    WHEN '/api/edit_page' is POSTed with a hyphenated wiki subdomain targetUrl
+    THEN check that the target endpoint uses the hyphenated subdomain and succeeds
+    """
+    mock_csrf = MagicMock()
+    mock_csrf.raise_for_status.return_value = None
+    mock_csrf.json.return_value = {'query': {'tokens': {'csrftoken': 'mock_token'}}}
+
+    mock_edit = MagicMock()
+    mock_edit.status_code = 200
+    mock_edit.json.return_value = {'edit': {'result': 'Success'}}
+
+    with patch('app.authenticated_session', return_value=MagicMock()), \
+         patch('app.requests.get', return_value=mock_csrf) as mock_get, \
+         patch('app.requests.post', return_value=mock_edit) as mock_post:
+        response = client.post('/api/edit_page', json={
+            'targetUrl': 'https://be-tarask.wikipedia.org/wiki/File:Test.png',
+            'content': 'test content'
+        })
+
+    assert response.status_code == 200
+    assert mock_get.call_args.kwargs['url'] == 'https://be-tarask.wikipedia.org/w/api.php'
+    assert mock_post.call_args.kwargs['url'] == 'https://be-tarask.wikipedia.org/w/api.php'

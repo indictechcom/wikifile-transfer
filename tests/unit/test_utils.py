@@ -10,6 +10,7 @@ from utils import (
     get_localized_wikitext,
     get_wikitext,
     process_task_item,
+    parse_wiki_url,
 )
 
 
@@ -394,3 +395,55 @@ class TestProcessTaskItem:
                 process_task_item(
                     'temp_images/test.png', 'wikipedia', task_item, 'png', MagicMock()
                 )
+
+
+class TestParseWikiUrl:
+    def test_standard_wiki_url(self):
+        assert parse_wiki_url('https://en.wikipedia.org/wiki/File:Test.png') == (
+            'en', 'wikipedia', 'File:Test.png'
+        )
+
+    @pytest.mark.parametrize("url,expected", [
+        (
+            'https://be-tarask.wikipedia.org/wiki/File:Test.png',
+            ('be-tarask', 'wikipedia', 'File:Test.png'),
+        ),
+        (
+            'https://nds-nl.wikipedia.org/wiki/File:Example.jpg',
+            ('nds-nl', 'wikipedia', 'File:Example.jpg'),
+        ),
+        (
+            'https://jv-x-bms.wikipedia.org/wiki/File:Photo.png',
+            ('jv-x-bms', 'wikipedia', 'File:Photo.png'),
+        ),
+        (
+            'https://shy-Latn.wiktionary.org/wiki/File:Audio.ogg',
+            ('shy-latn', 'wiktionary', 'File:Audio.ogg'),
+        ),
+        (
+            'https://commons.wikimedia.org/wiki/File:Logo.svg',
+            ('commons', 'wikimedia', 'File:Logo.svg'),
+        ),
+        (
+            'https://be-tarask.wikipedia.org/wiki/File:Test%20Image.png?oldid=123#file',
+            ('be-tarask', 'wikipedia', 'File:Test Image.png'),
+        ),
+        (
+            'https://nds-nl.wikipedia.org/wiki/File:C%23_logo.svg',
+            ('nds-nl', 'wikipedia', 'File:C#_logo.svg'),
+        ),
+    ])
+    def test_hyphenated_and_encoded_urls(self, url, expected):
+        assert parse_wiki_url(url) == expected
+
+    @pytest.mark.parametrize("invalid_url", [
+        '',
+        None,
+        'https://invalid-url.com/not-wiki',
+        'https://-.wikipedia.org/wiki/File:Test.png',
+        'https://en-.wikipedia.org/wiki/File:Test.png',
+        'https://en.wikipedia.org/wiki/',
+        'https://evil.com/https://en.wikipedia.org/wiki/File:Test.png',
+    ])
+    def test_invalid_urls_return_none(self, invalid_url):
+        assert parse_wiki_url(invalid_url) is None

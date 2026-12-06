@@ -111,4 +111,54 @@ describe('Upload Workflow: Synchronous', () => {
     cy.contains('label', /Name of the Target file/i).should('be.visible');
     cy.get('#target-filename-en').should('have.value', 'Example');
   });
+
+  it('parses hyphenated source wiki subdomain (be-tarask.wikipedia.org) for wikitext fetch and upload', () => {
+    const HYPHENATED_SOURCE_URL = 'https://be-tarask.wikipedia.org/wiki/File:Example.jpg';
+    cy.intercept(
+      {
+        method: 'GET',
+        url: '**/api/get_wikitext*',
+        query: {
+          src_lang: 'be-tarask',
+          src_project: 'wikipedia',
+          src_filename: 'File:Example.jpg',
+        },
+      },
+      { fixture: 'upload/wikitext-template.json' }
+    ).as('getWikiTextHyphenated');
+    visitHashRoute('/upload');
+
+    // Step 0: Enter URL with hyphenated language subdomain
+    typeInMuiInput('Enter Source URL', HYPHENATED_SOURCE_URL);
+    cy.contains('button', /next/i).click();
+
+    // Step 1: Defaults pre-selected (wikipedia, en)
+    cy.contains('label', /select project/i).should('be.visible');
+    cy.contains('button', /next/i).click();
+
+    // Step 2: Target filename auto-populated
+    cy.get('#target-filename-en').should('have.value', 'Example');
+    cy.contains('button', /next/i).click();
+    cy.wait('@wikimediaFileCheck');
+
+    // Step 3: Verify parseSourceUrl parsed src_lang=be-tarask and triggered /api/get_wikitext
+    cy.wait('@getWikiTextHyphenated').then((interception) => {
+      expect(interception.request.query).to.include({
+        src_lang: 'be-tarask',
+        src_project: 'wikipedia',
+        src_filename: 'File:Example.jpg',
+      });
+    });
+    cy.get('textarea').first().invoke('val').should('contain', '== Description ==');
+    cy.contains('button', /next/i).click();
+
+    // Step 4: Upload sends hyphenated srcUrl to backend
+    cy.contains('button', /upload file to target wiki/i).click();
+    cy.wait('@uploadFile').its('request.body').should('include', {
+      srcUrl: HYPHENATED_SOURCE_URL,
+      trproject: 'wikipedia',
+    });
+
+    cy.contains('Upload successful').should('be.visible');
+  });
 });
