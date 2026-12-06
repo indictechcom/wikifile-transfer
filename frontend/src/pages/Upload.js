@@ -236,22 +236,42 @@ function Upload() {
     }
 
     let currentPendingTasks = { ...initialTasks };
+    const finalStatuses = {};
+    let isPolling = false;
+
+    const finalizePolling = () => {
+      clearInterval(pollIntervalRef.current);
+      pollIntervalRef.current = null;
+      dispatch({ type: "SET_LOADING", payload: false });
+      dispatch({ type: "SET_ERROR", payload: null });
+
+      const statuses = Object.values(finalStatuses);
+      const allFailed = statuses.length > 0 && statuses.every((s) => s === "FAILURE");
+      const hasPartialOrFailure = statuses.some((s) => s === "PARTIAL" || s === "FAILURE");
+
+      if (allFailed) {
+        toast.error(t("upload-error"));
+      } else if (hasPartialOrFailure) {
+        toast.warning(t("partial-warning-default"));
+      } else {
+        toast.success(t("uploads-completed"));
+      }
+    };
+
+    if (Object.keys(currentPendingTasks).length === 0) {
+      finalizePolling();
+      return;
+    }
 
     pollIntervalRef.current = setInterval(async () => {
-      const pendingKeys = Object.keys(currentPendingTasks);
+      if (isPolling) return;
+      isPolling = true;
 
-      if (pendingKeys.length === 0) {
-        clearInterval(pollIntervalRef.current);
-        pollIntervalRef.current = null;
-        dispatch({ type: "SET_LOADING", payload: false });
-        dispatch({ type: "SET_ERROR", payload: null });
-        toast.success(t("uploads-completed"));
-        return;
-      }
+      try {
+        const pendingKeys = Object.keys(currentPendingTasks);
 
-      for (const lang of pendingKeys) {
-        const taskId = currentPendingTasks[lang];
-        try {
+        for (const lang of pendingKeys) {
+          const taskId = currentPendingTasks[lang];
           const response = await backendApi.get(`/api/task_status/${taskId}`);
           const { status, result, error, progress } = response.data;
 
@@ -266,6 +286,7 @@ function Upload() {
                 payload: { lang, text: result.wikitext }
               });
             }
+            finalStatuses[lang] = "SUCCESS";
             delete currentPendingTasks[lang];
           } else if (status === "PROGRESS") {
             dispatch({
@@ -283,25 +304,32 @@ function Upload() {
                 payload: { lang, text: result.wikitext }
               });
             }
+            finalStatuses[lang] = "PARTIAL";
             delete currentPendingTasks[lang];
           } else if (status === "FAILURE") {
             dispatch({
               type: "UPDATE_UPLOAD_RESULT",
               payload: { lang, result: { status: "FAILURE", error: error || t("task-failed-processing") } }
             });
+            finalStatuses[lang] = "FAILURE";
             delete currentPendingTasks[lang];
           }
-        } catch (pollError) {
-          clearInterval(pollIntervalRef.current);
-          pollIntervalRef.current = null;
-          dispatch({ type: "SET_LOADING", payload: false });
-          dispatch({ type: "SET_ERROR", payload: t("poll-error") });
-          toast.error(t("poll-error"));
-          return;
         }
-      }
 
-      dispatch({ type: "SET_PENDING_TASKS", payload: { ...currentPendingTasks } });
+        dispatch({ type: "SET_PENDING_TASKS", payload: { ...currentPendingTasks } });
+
+        if (Object.keys(currentPendingTasks).length === 0) {
+          finalizePolling();
+        }
+      } catch (pollError) {
+        clearInterval(pollIntervalRef.current);
+        pollIntervalRef.current = null;
+        dispatch({ type: "SET_LOADING", payload: false });
+        dispatch({ type: "SET_ERROR", payload: t("poll-error") });
+        toast.error(t("poll-error"));
+      } finally {
+        isPolling = false;
+      }
     }, 2000);
   }, [t]);
 

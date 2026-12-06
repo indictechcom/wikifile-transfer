@@ -2,7 +2,7 @@
 // task polling. Covers PENDING → SUCCESS transitions, FAILURE error
 // panels, and PARTIAL success warnings.
 
-import { visitHashRoute, typeInMuiInput } from '../../support/utils';
+import { visitHashRoute, typeInMuiInput, selectMuiMultiDropdownOptions } from '../../support/utils';
 
 describe('Upload Workflow: Asynchronous (Polling)', () => {
   const SOURCE_URL = 'https://en.wikipedia.org/wiki/File:AsyncTest.jpg';
@@ -66,6 +66,7 @@ describe('Upload Workflow: Asynchronous (Polling)', () => {
     // Result screen should appear with upload details
     cy.contains('View Wiki Page').should('be.visible');
     cy.get('img[alt="Uploaded File"]').should('be.visible');
+    cy.contains('Uploads completed.').should('be.visible');
   });
 
   it('displays failure panel when async task returns FAILURE status', () => {
@@ -82,9 +83,11 @@ describe('Upload Workflow: Asynchronous (Polling)', () => {
     // Wait for the FAILURE poll
     cy.wait('@taskFailed');
 
-    // Verify the red failure error panel is rendered
+    // Verify the red failure error panel is rendered without a success toast
     cy.contains('Upload failed').should('be.visible');
     cy.contains('Upload processing failed: file too large').should('be.visible');
+    cy.contains('An error occurred during upload.').should('be.visible');
+    cy.contains('Uploads completed.').should('not.exist');
   });
 
   it('displays partial-success warning when async task returns PARTIAL status', () => {
@@ -106,6 +109,8 @@ describe('Upload Workflow: Asynchronous (Polling)', () => {
     cy.contains('Template could not be applied').should('be.visible');
     // File preview should still be rendered below the warning
     cy.get('img[alt="Uploaded File"]').should('be.visible');
+    cy.contains('Some tasks did not complete fully.').should('be.visible');
+    cy.contains('Uploads completed.').should('not.exist');
   });
 
   it('displays processing uploads intermediate view with per-language progress cards during async upload', () => {
@@ -140,6 +145,48 @@ describe('Upload Workflow: Asynchronous (Polling)', () => {
     cy.wait('@taskSuccess');
 
     // After all tasks resolve, result screen should replace the progress view
+    cy.contains('View Wiki Page').should('be.visible');
+  });
+
+  it('shows warning toast when multi-language async upload has mixed SUCCESS and FAILURE', () => {
+    cy.stubUpload('upload/success-async-202-multi.json', 202);
+    cy.intercept('GET', `**/api/task_status/${TASK_ID_EN}`, {
+      fixture: 'upload/task-status-success.json'
+    }).as('taskEnSuccess');
+    cy.intercept('GET', '**/api/task_status/test-task-hi-456', {
+      fixture: 'upload/task-status-failure.json'
+    }).as('taskHiFailed');
+
+    visitHashRoute('/upload');
+
+    // Step 0: Enter source URL
+    typeInMuiInput('Enter Source URL', SOURCE_URL);
+    cy.contains('button', /next/i).click();
+
+    // Step 1: Add Hindi alongside pre-selected English
+    selectMuiMultiDropdownOptions('Select language', ['हिन्दी']);
+    cy.contains('button', /next/i).click();
+
+    // Step 2: Target filenames
+    cy.contains('label', /Name of the Target file/i).should('be.visible');
+    cy.contains('button', /next/i).click();
+    cy.wait('@wikimediaFileCheck');
+    cy.wait('@wikimediaFileCheck');
+
+    // Step 3: Template
+    cy.get('textarea').should('be.visible');
+    cy.contains('button', /next/i).click();
+
+    // Step 4: Upload
+    cy.contains('button', /upload file to target wiki/i).click();
+    cy.wait('@uploadFile');
+
+    cy.wait('@taskEnSuccess');
+    cy.wait('@taskHiFailed');
+
+    // Warning toast is displayed instead of a misleading success toast
+    cy.contains('Some tasks did not complete fully.').should('be.visible');
+    cy.contains('Uploads completed.').should('not.exist');
     cy.contains('View Wiki Page').should('be.visible');
   });
 });
